@@ -1,0 +1,112 @@
+"""Command line interface for accesslog-audit."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from accesslog_audit import __version__
+from accesslog_audit.analyzer import Thresholds, analyze
+from accesslog_audit.parser import ParsedAccessLog, merge, parse_text
+
+
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("value must be at least 1")
+    return number
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="accesslog-audit",
+        description="Triage web access logs for probes, traversal, injection, and bursts.",
+    )
+    parser.add_argument("files", nargs="+", help="Access log files to analyze.")
+    parser.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+    parser.add_argument(
+        "--max-404",
+        type=_positive_int,
+        default=20,
+        help="404 responses per client that trigger high_error_client (default: 20).",
+    )
+    parser.add_argument(
+        "--max-auth-failures",
+        type=_positive_int,
+        default=10,
+        help="401/403 responses per client that trigger a burst finding (default: 10).",
+    )
+    parser.add_argument(
+        "--fail-on-findings",
+        action="store_true",
+        help="Exit with status 1 when at least one finding is reported.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    return parser
+
+
+def render_text(result: dict[str, Any]) -> str:
+    summary = result["summary"]
+    lines = [
+        f"Scanned {summary['files_scanned']} file(s): {summary['requests']} request(s), "
+        f"{summary['malformed_lines']} malformed line(s), {summary['clients']} client(s), "
+        f"{summary['flagged_clients']} flagged."
+    ]
+    if not result["findings"]:
+        lines.append("No suspicious access log patterns found.")
+    else:
+        lines.append(f"Findings ({len(result['findings'])}):")
+        for item in result["findings"]:
+            examples = ""
+            if item.get("examples"):
+                examples = f" examples={', '.join(item['examples'])}"
+            lines.append(
+                f"  [{item['severity'].upper()}] {item['client']} {item['rule']}: "
+                f"{item['message']}{examples}"
+            )
+    if result["clients"]:
+        lines.append("Clients:")
+        for client in result["clients"]:
+            lines.append(
+                f"  {client['client']}: requests={client['requests']} "
+                f"4xx={client['status_4xx']} 5xx={client['status_5xx']} "
+                f"404={client['not_found']} auth_failures={client['auth_failures']} "
+                f"flagged={'yes' if client['flagged'] else 'no'}"
+            )
+    return "\n".join(lines)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    parsed = ParsedAccessLog()
+    errors: list[dict[str, str]] = []
+    scanned = 0
+    for raw_path in args.files:
+        path = Path(raw_path)
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            errors.append({"path": raw_path, "error": str(exc)})
+            print(f"warning: {raw_path}: {exc}", file=sys.stderr)
+            continue
+        scanned += 1
+        merge(parsed, parse_text(text, source=raw_path))
+    thresholds = Thresholds(max_404=args.max_404, max_auth_failures=args.max_auth_failures)
+    result = analyze(parsed.records, thresholds)
+    result["summary"]["files_scanned"] = scanned
+    result["summary"]["malformed_lines"] = len(parsed.malformed_lines)
+    result["errors"] = errors
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(render_text(result))
+    if scanned == 0 and errors:
+        return 2
+    if args.fail_on_findings and result["findings"]:
+        return 1
+    return 0
