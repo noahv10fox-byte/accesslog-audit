@@ -47,7 +47,8 @@ def test_detects_traversal_sensitive_injection_scanner_and_method() -> None:
     assert traversal["severity"] == "high"
     assert traversal["count"] == 1
     assert result["summary"]["flagged_clients"] == 1
-    assert result["summary"]["by_severity"]["high"] == 2
+    assert result["summary"]["by_severity"]["high"] == 3
+    assert "recon_then_attack" in rules
     assert result["findings"][0]["severity"] == "high"
 
 

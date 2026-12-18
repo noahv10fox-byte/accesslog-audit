@@ -10,8 +10,20 @@ from typing import Any
 
 from accesslog_audit import __version__
 from accesslog_audit.analyzer import SEVERITY_RANK, Thresholds, analyze
-from accesslog_audit.gate import add_common_arguments, finish_output
-from accesslog_audit.parser import ParsedAccessLog, merge, parse_combined_only, parse_text
+from accesslog_audit.gate import (
+    add_common_arguments,
+    finish_output,
+    load_config,
+    resolve_min_severity,
+)
+from accesslog_audit.parser import (
+    ParsedAccessLog,
+    looks_like_csv,
+    merge,
+    parse_combined_only,
+    parse_csv,
+    parse_text,
+)
 
 PROG = "accesslog-audit"
 
@@ -31,9 +43,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("files", nargs="+", help="Access log files to analyze.")
     parser.add_argument(
         "--input-format",
-        choices=("auto", "combined", "json"),
+        choices=("auto", "combined", "json", "csv", "syslog"),
         default="auto",
-        help="Input format: combined/common text or JSON lines (default: auto).",
+        help="Input format: combined/common, JSON lines, CSV, or syslog-prefixed (default: auto).",
     )
     parser.add_argument(
         "--max-404",
@@ -52,6 +64,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=_positive_int,
         default=10,
         help="5xx responses per client that trigger server_error_burst (default: 10).",
+    )
+    parser.add_argument(
+        "--max-requests",
+        type=_positive_int,
+        default=100,
+        help="Requests per client that trigger request_flood (default: 100).",
+    )
+    parser.add_argument(
+        "--max-login-failures",
+        type=_positive_int,
+        default=5,
+        help="Failed login POSTs per client that trigger login_bruteforce (default: 5).",
     )
     add_common_arguments(parser, __version__, PROG)
     return parser
@@ -99,6 +123,12 @@ def _looks_like_jsonlines(text: str) -> bool:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    try:
+        config = load_config(args.config)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    min_severity = resolve_min_severity(args, config)
     parsed = ParsedAccessLog()
     errors: list[dict[str, str]] = []
     scanned = 0
@@ -114,7 +144,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         use_json = args.input_format == "json" or (
             args.input_format == "auto" and _looks_like_jsonlines(text)
         )
-        if use_json:
+        use_csv = args.input_format == "csv" or (
+            args.input_format == "auto" and looks_like_csv(text)
+        )
+        if use_csv:
+            merge(parsed, parse_csv(text, source=raw_path))
+        elif use_json:
             merge(parsed, parse_text(text, source=raw_path))
         else:
             merge(parsed, parse_combined_only(text, source=raw_path))
@@ -122,10 +157,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_404=args.max_404,
         max_auth_failures=args.max_auth_failures,
         max_5xx=args.max_5xx,
+        max_requests=args.max_requests,
+        max_login_failures=args.max_login_failures,
     )
     result = analyze(parsed.records, thresholds)
     result["summary"]["malformed_lines"] = len(parsed.malformed_lines)
-    threshold = SEVERITY_RANK[args.min_severity]
+    threshold = SEVERITY_RANK[min_severity]
     result["findings"] = [
         item for item in result["findings"] if SEVERITY_RANK[item["severity"]] <= threshold
     ]
@@ -137,4 +174,5 @@ def main(argv: Sequence[str] | None = None) -> int:
         render_text,
         scanned=scanned,
         errors=errors,
+        config=config,
     )

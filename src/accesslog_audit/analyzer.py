@@ -54,6 +54,16 @@ WEBSHELL_MARKERS = (
     "base64_decode(",
 )
 SSRF_TOKENS = ("169.254.169.254", "metadata.google.internal")
+LOGIN_PATH_RE = re.compile(r"(?:login|signin|sign-in|/auth|session|wp-login)", re.IGNORECASE)
+RECON_RULES = {"sensitive_path", "scanner_user_agent"}
+ATTACK_RULES = {
+    "path_traversal",
+    "injection_attempt",
+    "log4j_jndi",
+    "webshell_probe",
+    "ssrf_attempt",
+    "login_bruteforce",
+}
 SCANNER_TOKENS = (
     "sqlmap",
     "nikto",
@@ -142,6 +152,8 @@ class Thresholds:
     max_404: int = 20
     max_auth_failures: int = 10
     max_5xx: int = 10
+    max_requests: int = 100
+    max_login_failures: int = 5
 
 
 def analyze(records: list[AccessRecord], thresholds: Thresholds | None = None) -> dict[str, Any]:
@@ -155,6 +167,8 @@ def analyze(records: list[AccessRecord], thresholds: Thresholds | None = None) -
     status_5xx: Counter[str] = Counter()
     events: dict[tuple[str, str], list[str]] = defaultdict(list)
     findings: list[dict[str, Any]] = []
+    client_rules: dict[str, set[str]] = defaultdict(set)
+    login_failures: Counter[str] = Counter()
 
     for record in records:
         client = record.client
@@ -187,6 +201,12 @@ def analyze(records: list[AccessRecord], thresholds: Thresholds | None = None) -
             _add_example(events, (client, "scanner_user_agent"), record.user_agent)
         if record.method in {"TRACE", "TRACK", "CONNECT"}:
             _add_example(events, (client, "suspicious_method"), f"{record.method} {record.path}")
+        if (
+            record.method == "POST"
+            and record.status in {401, 403}
+            and LOGIN_PATH_RE.search(decoded)
+        ):
+            login_failures[client] += 1
 
     rule_meta = {
         "path_traversal": ("high", "request paths contain directory traversal sequences"),
@@ -203,6 +223,7 @@ def analyze(records: list[AccessRecord], thresholds: Thresholds | None = None) -
     }
     for (client, rule), examples in events.items():
         severity, message = rule_meta[rule]
+        client_rules[client].add(rule)
         findings.append(_event_finding(client, rule, severity, examples, message))
     for client, count in not_found.items():
         if count >= config.max_404:
@@ -241,6 +262,54 @@ def analyze(records: list[AccessRecord], thresholds: Thresholds | None = None) -
                     "examples": [],
                     "message": f"{count} 5xx responses (threshold {config.max_5xx})",
                 }
+            )
+    for client, count in login_failures.items():
+        if count >= config.max_login_failures:
+            findings.append(
+                {
+                    "client": client,
+                    "rule": "login_bruteforce",
+                    "severity": "medium",
+                    "count": count,
+                    "examples": [],
+                    "message": (
+                        f"{count} failed login POST requests from one client "
+                        f"(threshold {config.max_login_failures})"
+                    ),
+                }
+            )
+    for client, count in clients.items():
+        if count >= config.max_requests:
+            findings.append(
+                {
+                    "client": client,
+                    "rule": "request_flood",
+                    "severity": "low",
+                    "count": count,
+                    "examples": [],
+                    "message": (
+                        f"{count} requests from one client (threshold {config.max_requests})"
+                    ),
+                }
+            )
+    for item in findings:
+        item_client = item.get("client")
+        item_rule = item.get("rule")
+        if isinstance(item_client, str) and isinstance(item_rule, str):
+            client_rules[item_client].add(item_rule)
+    for client, rules in sorted(client_rules.items()):
+        if rules & RECON_RULES and rules & ATTACK_RULES:
+            correlated_examples: list[str] = []
+            for rule in sorted((rules & RECON_RULES) | (rules & ATTACK_RULES)):
+                correlated_examples.extend(events[(client, rule)][:1])
+            findings.append(
+                _event_finding(
+                    client,
+                    "recon_then_attack",
+                    "high",
+                    correlated_examples or [client],
+                    "client performed reconnaissance and exploit attempts in the same log",
+                )
             )
 
     findings.sort(
@@ -283,6 +352,8 @@ def analyze(records: list[AccessRecord], thresholds: Thresholds | None = None) -
             "max_404": config.max_404,
             "max_auth_failures": config.max_auth_failures,
             "max_5xx": config.max_5xx,
+            "max_requests": config.max_requests,
+            "max_login_failures": config.max_login_failures,
         },
         "findings": findings,
         "clients": client_summary,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import re
 from dataclasses import dataclass, field
@@ -12,6 +14,10 @@ _LOG_RE = re.compile(
     r'(?:\s+"(?P<referer>[^"]*)"\s+"(?P<user_agent>[^"]*)")?\s*$'
 )
 _ALLOWED_PROTOCOLS = {"HTTP/0.9", "HTTP/1.0", "HTTP/1.1", "HTTP/2", "HTTP/2.0", "HTTP/3"}
+_SYSLOG_RE = re.compile(
+    r"^(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}"
+    r"|\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+[^:]+:\s+"
+)
 
 
 @dataclass(frozen=True)
@@ -42,7 +48,11 @@ class ParsedAccessLog:
 def parse_line(line: str, source: str, number: int) -> AccessRecord | None:
     """Parse one combined or common log line. Return None if malformed."""
 
-    match = _LOG_RE.match(line.strip())
+    candidate = line.strip()
+    syslog = _SYSLOG_RE.match(candidate)
+    if syslog is not None:
+        candidate = candidate[syslog.end() :]
+    match = _LOG_RE.match(candidate)
     if match is None:
         return None
     request = match.group("request").strip()
@@ -89,8 +99,28 @@ def parse_json_line(line: str, source: str, number: int) -> AccessRecord | None:
         return None
     if not isinstance(payload, dict):
         return None
-    client = _first(payload, ("client", "remote_addr", "client_ip", "src_ip", "remote_ip"))
-    timestamp = _first(payload, ("timestamp", "time", "time_iso8601", "@timestamp", "date"))
+    top = {str(key).lower(): value for key, value in payload.items()}
+    nested = payload.get("httpRequest")
+    if not isinstance(nested, dict):
+        nested = payload.get("request") if isinstance(payload.get("request"), dict) else None
+    if nested is not None:
+        payload = {**payload, **nested}
+    payload = {str(key).lower(): value for key, value in payload.items()}
+    client = _first(
+        payload,
+        (
+            "client",
+            "clientip",
+            "remote_addr",
+            "client_ip",
+            "src_ip",
+            "remote_ip",
+            "remoteaddress",
+        ),
+    )
+    timestamp = _first(top, ("timestamp", "time", "time_iso8601", "@timestamp", "date")) or _first(
+        payload, ("timestamp", "time", "time_iso8601", "@timestamp", "date")
+    )
     method = ""
     path = ""
     protocol = ""
@@ -110,7 +140,9 @@ def parse_json_line(line: str, source: str, number: int) -> AccessRecord | None:
         protocol = _first(payload, ("protocol", "server_protocol", "http_protocol")).upper()
     if protocol and protocol not in _ALLOWED_PROTOCOLS:
         return None
-    status_text = _first(payload, ("status", "status_code", "response_code", "http_status"))
+    status_text = _first(
+        payload, ("status", "status_code", "response_code", "http_status", "scstatus")
+    )
     if not status_text:
         return None
     try:
@@ -137,7 +169,7 @@ def parse_json_line(line: str, source: str, number: int) -> AccessRecord | None:
         status=status,
         size=size,
         referer=_first(payload, ("referer", "http_referer", "referrer")),
-        user_agent=_first(payload, ("user_agent", "http_user_agent", "userAgent")),
+        user_agent=_first(payload, ("user_agent", "http_user_agent", "useragent")),
     )
 
 
@@ -170,6 +202,51 @@ def parse_combined_only(text: str, source: str = "<stdin>") -> ParsedAccessLog:
         record = parse_line(line, source, number)
         if record is None:
             parsed.malformed_lines.append((source, number, line.strip()[:200]))
+        else:
+            parsed.records.append(record)
+    return parsed
+
+
+def looks_like_csv(text: str) -> bool:
+    """Return True when the first line looks like a CSV access log header."""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith(("{", "[")):
+            return False
+        if "," not in line:
+            return False
+        lowered = line.lower()
+        return "status" in lowered and (
+            "client" in lowered or "remote_addr" in lowered or "client_ip" in lowered
+        )
+    return False
+
+
+def parse_csv(text: str, source: str = "<stdin>") -> ParsedAccessLog:
+    """Parse CSV access log exports with a header row."""
+
+    parsed = ParsedAccessLog()
+    lines = text.splitlines()
+    start = 0
+    for index, raw_line in enumerate(lines, start=1):
+        if raw_line.strip():
+            start = index
+            break
+    if start == 0:
+        return parsed
+    reader = csv.DictReader(io.StringIO("\n".join(lines[start - 1 :])))
+    if reader.fieldnames is None:
+        return parsed
+    for offset, row in enumerate(reader, start=start + 1):
+        payload = {key.strip().lower(): (value or "").strip() for key, value in row.items() if key}
+        if not any(payload.values()):
+            continue
+        renderer = json.dumps(payload, ensure_ascii=False)
+        record = parse_json_line(renderer, source, offset)
+        if record is None:
+            parsed.malformed_lines.append((source, offset, renderer[:200]))
         else:
             parsed.records.append(record)
     return parsed
