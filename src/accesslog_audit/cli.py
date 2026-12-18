@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from accesslog_audit import __version__
-from accesslog_audit.analyzer import Thresholds, analyze
-from accesslog_audit.parser import ParsedAccessLog, merge, parse_text
+from accesslog_audit.analyzer import SEVERITY_RANK, Thresholds, analyze
+from accesslog_audit.gate import add_common_arguments, finish_output
+from accesslog_audit.parser import ParsedAccessLog, merge, parse_combined_only, parse_text
+
+PROG = "accesslog-audit"
 
 
 def _positive_int(value: str) -> int:
@@ -23,11 +25,16 @@ def _positive_int(value: str) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="accesslog-audit",
+        prog=PROG,
         description="Triage web access logs for probes, traversal, injection, and bursts.",
     )
     parser.add_argument("files", nargs="+", help="Access log files to analyze.")
-    parser.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+    parser.add_argument(
+        "--input-format",
+        choices=("auto", "combined", "json"),
+        default="auto",
+        help="Input format: combined/common text or JSON lines (default: auto).",
+    )
     parser.add_argument(
         "--max-404",
         type=_positive_int,
@@ -41,11 +48,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="401/403 responses per client that trigger a burst finding (default: 10).",
     )
     parser.add_argument(
-        "--fail-on-findings",
-        action="store_true",
-        help="Exit with status 1 when at least one finding is reported.",
+        "--max-5xx",
+        type=_positive_int,
+        default=10,
+        help="5xx responses per client that trigger server_error_burst (default: 10).",
     )
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    add_common_arguments(parser, __version__, PROG)
     return parser
 
 
@@ -80,6 +88,14 @@ def render_text(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _looks_like_jsonlines(text: str) -> bool:
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line:
+            return line.startswith("{")
+    return False
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -95,18 +111,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"warning: {raw_path}: {exc}", file=sys.stderr)
             continue
         scanned += 1
-        merge(parsed, parse_text(text, source=raw_path))
-    thresholds = Thresholds(max_404=args.max_404, max_auth_failures=args.max_auth_failures)
+        use_json = args.input_format == "json" or (
+            args.input_format == "auto" and _looks_like_jsonlines(text)
+        )
+        if use_json:
+            merge(parsed, parse_text(text, source=raw_path))
+        else:
+            merge(parsed, parse_combined_only(text, source=raw_path))
+    thresholds = Thresholds(
+        max_404=args.max_404,
+        max_auth_failures=args.max_auth_failures,
+        max_5xx=args.max_5xx,
+    )
     result = analyze(parsed.records, thresholds)
-    result["summary"]["files_scanned"] = scanned
     result["summary"]["malformed_lines"] = len(parsed.malformed_lines)
-    result["errors"] = errors
-    if args.json:
-        print(json.dumps(result, indent=2, ensure_ascii=False))
-    else:
-        print(render_text(result))
-    if scanned == 0 and errors:
-        return 2
-    if args.fail_on_findings and result["findings"]:
-        return 1
-    return 0
+    threshold = SEVERITY_RANK[args.min_severity]
+    result["findings"] = [
+        item for item in result["findings"] if SEVERITY_RANK[item["severity"]] <= threshold
+    ]
+    return finish_output(
+        result,
+        args,
+        PROG,
+        __version__,
+        render_text,
+        scanned=scanned,
+        errors=errors,
+    )

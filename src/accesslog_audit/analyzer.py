@@ -30,8 +30,30 @@ SENSITIVE_PATHS = (
     "/manager/html",
     "/solr/admin",
     "/etc/passwd",
+    "/etc/shadow",
+    "/proc/self/environ",
     "/shell.php",
+    "/.htaccess",
+    "/.git-credentials",
+    "/.kube/config",
+    "/.DS_Store",
+    "/wp-config.php",
+    "/config.php",
+    "/backup.zip",
+    "/db.sql",
+    "/docker-compose.yml",
 )
+WEBSHELL_MARKERS = (
+    "c99shell",
+    "r57shell",
+    "webshell",
+    "?cmd=",
+    "&cmd=",
+    "cmd=whoami",
+    "cmd=id",
+    "base64_decode(",
+)
+SSRF_TOKENS = ("169.254.169.254", "metadata.google.internal")
 SCANNER_TOKENS = (
     "sqlmap",
     "nikto",
@@ -74,6 +96,15 @@ def _is_traversal(raw_path: str, decoded: str) -> bool:
     return "../" in decoded or "..\\" in decoded or "%2e%2e" in raw_lower
 
 
+def _is_ssrf(decoded: str) -> bool:
+    if any(token in decoded for token in SSRF_TOKENS):
+        return True
+    if "?" not in decoded:
+        return False
+    query = decoded.split("?", 1)[1]
+    return "http://" in query or "https://" in query
+
+
 def _injection_match(decoded: str) -> str | None:
     for pattern in INJECTION_PATTERNS:
         if pattern.search(decoded):
@@ -110,6 +141,7 @@ class Thresholds:
 
     max_404: int = 20
     max_auth_failures: int = 10
+    max_5xx: int = 10
 
 
 def analyze(records: list[AccessRecord], thresholds: Thresholds | None = None) -> dict[str, Any]:
@@ -144,6 +176,12 @@ def analyze(records: list[AccessRecord], thresholds: Thresholds | None = None) -
             _add_example(events, (client, "sensitive_path"), record.path)
         if _injection_match(decoded) is not None:
             _add_example(events, (client, "injection_attempt"), record.path)
+        if "${jndi:" in decoded or "jndi:ldap" in decoded or "jndi:rmi" in decoded:
+            _add_example(events, (client, "log4j_jndi"), record.path)
+        if _is_ssrf(decoded):
+            _add_example(events, (client, "ssrf_attempt"), record.path)
+        if any(marker in decoded for marker in WEBSHELL_MARKERS):
+            _add_example(events, (client, "webshell_probe"), record.path)
         agent = record.user_agent.lower()
         if any(token in agent for token in SCANNER_TOKENS):
             _add_example(events, (client, "scanner_user_agent"), record.user_agent)
@@ -159,6 +197,9 @@ def analyze(records: list[AccessRecord], thresholds: Thresholds | None = None) -
         "sensitive_path": ("medium", "request paths target common sensitive files or admin panels"),
         "scanner_user_agent": ("medium", "user agent matches a known scanner or attack tool"),
         "suspicious_method": ("medium", "unusual HTTP method observed"),
+        "log4j_jndi": ("high", "request contains a Log4j JNDI lookup payload"),
+        "webshell_probe": ("high", "request matches a webshell or command parameter marker"),
+        "ssrf_attempt": ("medium", "request references a cloud metadata endpoint or URL"),
     }
     for (client, rule), examples in events.items():
         severity, message = rule_meta[rule]
@@ -187,6 +228,18 @@ def analyze(records: list[AccessRecord], thresholds: Thresholds | None = None) -
                     "message": (
                         f"{count} 401/403 responses (threshold {config.max_auth_failures})"
                     ),
+                }
+            )
+    for client, count in status_5xx.items():
+        if count >= config.max_5xx:
+            findings.append(
+                {
+                    "client": client,
+                    "rule": "server_error_burst",
+                    "severity": "low",
+                    "count": count,
+                    "examples": [],
+                    "message": f"{count} 5xx responses (threshold {config.max_5xx})",
                 }
             )
 
@@ -229,6 +282,7 @@ def analyze(records: list[AccessRecord], thresholds: Thresholds | None = None) -
         "thresholds": {
             "max_404": config.max_404,
             "max_auth_failures": config.max_auth_failures,
+            "max_5xx": config.max_5xx,
         },
         "findings": findings,
         "clients": client_summary,
